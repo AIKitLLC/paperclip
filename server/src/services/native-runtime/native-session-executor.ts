@@ -7107,13 +7107,15 @@ export async function recoverPluginRunnerCheckpoint(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   /** The caller already described this run's plugin task. */
   pluginTaskDescribed?: boolean;
+  /** Set when warm adoption already declined or does not apply and a resumed lease may point at an unretained predecessor. */
+  allowResumedTaskRecovery?: boolean;
   onPluginTaskDescribed?: (description: PluginTaskDescription) => void;
   onCheckpointVerified?: () => void;
   loadPriorRun?: TerminalPriorRunLoader;
 }, scoped: string): Promise<{ checkpointUnavailable?: true; quarantinedOwnerRetired?: true } | void> {
   const target = input.runnerExecutionTarget;
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask || !target.leaseId ||
-      target.sandboxLeaseAcquisition?.outcome === "resumed") return;
+      (target.sandboxLeaseAcquisition?.outcome === "resumed" && !input.allowResumedTaskRecovery)) return;
   let root = scoped;
   const quarantined = !existsSync(scoped);
   const deny = (reason: string): never => { throw new Error(`runner_state_identity_mismatch: plugin_checkpoint_recovery_unproven: ${reason}`); };
@@ -7165,8 +7167,17 @@ export async function recoverPluginRunnerCheckpoint(input: {
       return false;
     }
   };
-  const resumeFrom = await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
-    leaseId: target.leaseId, priorIdentity: identity, inspectCheckpoint: true });
+  const allowSameProviderTask = target.sandboxLeaseAcquisition?.outcome === "resumed";
+  if (allowSameProviderTask) {
+    await describePluginTaskBeforeRead(input, target.runnerTask);
+  }
+  const resumeFrom = await resolvePluginTaskResume(input.db, {
+    companyId: input.execution.binding.companyId,
+    leaseId: target.leaseId,
+    priorIdentity: identity,
+    inspectCheckpoint: true,
+    ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
+  });
   let checkpoint: ReturnType<typeof environmentTaskResultSchema.parse>;
   try {
     await describePluginTaskBeforeRead(input, target.runnerTask);
@@ -7373,6 +7384,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   projectedControlBytes?: string;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   pluginCheckpointUnavailableConfirmed?: boolean;
+  currentPluginTaskId?: string;
   stopAbandonedLocalRunner?: boolean;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }): Promise<{ finished: true; run: typeof heartbeatRuns.$inferSelect; recheck: () => Promise<string | null> }
@@ -7405,17 +7417,18 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   }
   if (!localRunner && target.kind === "remote" && target.transport === "sandbox") {
     const outcome = target.sandboxLeaseAcquisition?.outcome ?? "";
+    const currentProviderLeaseId = input.currentPluginTaskId ?? target.sandboxLeaseAcquisition?.providerLeaseId;
     // A retry resuming a separate sandbox (such as its own bootstrap sandbox)
     // that never held this owner's leases cannot hold its live Runner, even if
     // the predecessor's separate sandbox lease is retained or pending cleanup;
     // same-sandbox resumes stay on the live path. remoteRunnerGone below still
     // enforces ended leases before ignoring unanswered tool inputs.
     const resumedOtherSandbox = outcome === "resumed"
-      && Boolean(target.sandboxLeaseAcquisition?.providerLeaseId)
+      && Boolean(currentProviderLeaseId)
       && await priorRemoteSandboxLeasesExcludeCurrent(input.db, {
         companyId: input.execution.binding.companyId,
         runId: identity.runId,
-        currentProviderLeaseId: target.sandboxLeaseAcquisition?.providerLeaseId,
+        currentProviderLeaseId,
       });
     if (!["created", "replacement"].includes(outcome) && !resumedOtherSandbox) {
       return refuse(`sandbox_${retirementReasonName("sandboxOutcome", outcome)}`);
@@ -7427,10 +7440,12 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   try { originalBytes = readBoundedNativeFile(statePath, NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8"); }
   catch { return refuse("journal_unreadable"); }
   const { binding } = input.execution;
+  const effectiveProviderLeaseId = target?.kind === "remote" && target.transport === "sandbox"
+    ? (input.currentPluginTaskId ?? target.sandboxLeaseAcquisition?.providerLeaseId)
+    : undefined;
   const remoteRunnerGone = !localRunner && await priorRemoteSandboxLeasesEnded(input.db, {
     companyId: binding.companyId, runId: identity.runId,
-    currentProviderLeaseId: target?.kind === "remote" && target.transport === "sandbox"
-      ? target.sandboxLeaseAcquisition?.providerLeaseId : undefined,
+    currentProviderLeaseId: effectiveProviderLeaseId,
   });
   if (confirmedGonePluginTask && !remoteRunnerGone) {
     return refuse("prior_lease_active");
@@ -7445,8 +7460,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
     if (!localRunner && !remoteRunnerGone && projection.refused.startsWith("journal_tool_input_unanswered(")) {
       const leases = await describePriorRemoteSandboxLeases(input.db, {
         companyId: binding.companyId, runId: identity.runId,
-        currentProviderLeaseId: target?.kind === "remote" && target.transport === "sandbox"
-          ? target.sandboxLeaseAcquisition?.providerLeaseId : undefined,
+        currentProviderLeaseId: effectiveProviderLeaseId,
       });
       return refuse(`${projection.refused.slice(0, -1)};lease=${leases})`);
     }
@@ -7633,7 +7647,7 @@ async function retireFinishedPerTurnRunnerdOwner(input: Parameters<typeof inspec
   if (!proof.finished && proof.refused === "prior_lease_active" && typeof input.identity.runId === "string" && input.identity.runId) {
     const target = input.runnerExecutionTarget;
     const currentProviderLeaseId = target?.kind === "remote" && target.transport === "sandbox"
-      ? target.sandboxLeaseAcquisition?.providerLeaseId
+      ? (input.currentPluginTaskId ?? target.sandboxLeaseAcquisition?.providerLeaseId)
       : undefined;
     if (await waitForPriorRemoteSandboxLeasesToEnd(input.db, {
       companyId: input.execution.binding.companyId,
@@ -8078,6 +8092,7 @@ async function migrateRunnerdStateRoot(input: {
   skipWarmRestore?: boolean;
   pluginCheckpointRecoveryAttempted?: boolean;
   pluginTaskDescribed?: boolean;
+  currentPluginTaskId?: string;
   onPluginTaskDescribed?: (description: PluginTaskDescription) => void;
   onPriorOwnerRetired?: () => void;
 }): Promise<VerifiedWarmTransitionBinding | undefined> {
@@ -8116,9 +8131,22 @@ async function migrateRunnerdStateRoot(input: {
   } else {
     await archiveSettledPromise;
   }
+  let describedPluginTaskId = input.currentPluginTaskId;
+  let pluginTaskDescribed = input.pluginTaskDescribed === true;
+  const recordPluginTaskDescription = (description: PluginTaskDescription) => {
+    describedPluginTaskId = description.taskId;
+    pluginTaskDescribed = true;
+    input.onPluginTaskDescribed?.(description);
+  };
   let pluginCheckpointUnavailableConfirmed = input.pluginCheckpointUnavailableConfirmed === true;
   if (!input.restartRecovery && !input.retainedWarmOwnerRunId && !pluginCheckpointUnavailableConfirmed && !input.pluginCheckpointRecoveryAttempted) {
-    const recovered = await recoverPluginRunnerCheckpoint({ ...input, loadPriorRun }, scoped);
+    const recovered = await recoverPluginRunnerCheckpoint({
+      ...input,
+      pluginTaskDescribed,
+      allowResumedTaskRecovery: true,
+      onPluginTaskDescribed: recordPluginTaskDescription,
+      loadPriorRun,
+    }, scoped);
     if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
     if (recovered?.quarantinedOwnerRetired) input.onPriorOwnerRetired?.();
   }
@@ -8203,11 +8231,12 @@ async function migrateRunnerdStateRoot(input: {
     const taskTarget = input.runnerExecutionTarget;
     if (durableIdentityMatchesExecution(identity, input.execution)
       && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
-      && (input.restartRecovery?.kind === "resume_dead_runner"
-        || (!input.restartRecovery && identity.environmentLeaseId !== taskTarget.leaseId))) {
+      && input.restartRecovery?.kind === "resume_dead_runner") {
       const resumeFrom = taskTarget.sandboxLeaseAcquisition?.outcome === "resumed" ? undefined : await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
         leaseId: taskTarget.leaseId, priorIdentity: identity, inspectCheckpoint: true });
-      if (resumeFrom !== undefined) await describePluginTaskBeforeRead(input, taskTarget.runnerTask);
+      if (resumeFrom !== undefined) {
+        await describePluginTaskBeforeRead({ pluginTaskDescribed, onPluginTaskDescribed: recordPluginTaskDescription }, taskTarget.runnerTask);
+      }
       await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity, resumeFrom);
     }
     if (input.restartRecovery?.kind === "bootstrap_incomplete" && identity.runId === input.execution.binding.runId) {
@@ -8289,6 +8318,10 @@ async function migrateRunnerdStateRoot(input: {
           return;
         }
         const taskLeaseTarget = input.runnerExecutionTarget;
+        const isPluginTaskLease =
+          taskLeaseTarget?.kind === "remote" &&
+          taskLeaseTarget.transport === "sandbox" &&
+          Boolean(taskLeaseTarget.runnerTask);
         const preProviderBootstrap = await admitPreProviderRemoteBootstrapRetry({
           db: input.db,
           execution: input.execution,
@@ -8296,10 +8329,11 @@ async function migrateRunnerdStateRoot(input: {
           preparedExecutionAdmission: input.preparedExecutionAdmission,
           localStateContents,
           expectedEnvironmentLeaseId: (
-            taskLeaseTarget?.kind === "remote" && taskLeaseTarget.transport === "sandbox" && taskLeaseTarget.runnerTask
+            isPluginTaskLease
               ? taskLeaseTarget.leaseId
               : undefined
           ) ?? input.execution.binding.executionWorkspaceId,
+          ...(isPluginTaskLease ? { pluginTaskLeaseId: taskLeaseTarget.leaseId ?? null } : {}),
         });
         if (preProviderBootstrap) {
           const target = input.runnerExecutionTarget;
@@ -8324,9 +8358,20 @@ async function migrateRunnerdStateRoot(input: {
       }
       if (!input.restartRecovery
         && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
-        && identity.environmentLeaseId === taskTarget.leaseId
         && runnerdAuthorityLifecycle(scoped, identity) === "absent") {
-        await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity);
+        const resumeFrom =
+          identity.environmentLeaseId === taskTarget.leaseId || taskTarget.sandboxLeaseAcquisition?.outcome === "resumed"
+            ? undefined
+            : await resolvePluginTaskResume(input.db, {
+                companyId: input.execution.binding.companyId,
+                leaseId: taskTarget.leaseId,
+                priorIdentity: identity,
+                inspectCheckpoint: true,
+              });
+        if (resumeFrom !== undefined) {
+          await describePluginTaskBeforeRead({ pluginTaskDescribed, onPluginTaskDescribed: recordPluginTaskDescription }, taskTarget.runnerTask);
+        }
+        await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity, resumeFrom);
       }
       if (
         runnerdAuthorityLifecycleWithVerifiedBackup({
@@ -8358,7 +8403,13 @@ async function migrateRunnerdStateRoot(input: {
         || (pluginCheckpointUnavailableConfirmed && verification === "verified"))
         && !input.retainedWarmOwnerRunId
         && (!input.restartRecovery || input.restartRecovery.kind === "bootstrap_incomplete")) {
-        const retirement = await retireFinishedPerTurnRunnerdOwner({ ...input, root: scoped, identity, pluginCheckpointUnavailableConfirmed });
+        const retirement = await retireFinishedPerTurnRunnerdOwner({
+          ...input,
+          root: scoped,
+          identity,
+          pluginCheckpointUnavailableConfirmed,
+          currentPluginTaskId: describedPluginTaskId,
+        });
         if (retirement.retired) {
           input.onPriorOwnerRetired?.();
           return;
@@ -9980,6 +10031,49 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   // execution restored the last save into its own root of the same sandbox.
   let movedAllocation = false;
   if (target.runnerTask) {
+    const [priorLease] = await input.db
+      .select()
+      .from(environmentLeases)
+      .where(
+        and(
+          eq(environmentLeases.companyId, input.execution.binding.companyId),
+          eq(environmentLeases.id, prior.environmentLeaseId),
+        ),
+      )
+      .limit(1);
+    if (
+      priorLease?.metadata?.runnerTaskExecutionStopped === true &&
+      priorLease.metadata?.runnerTaskSessionRetained !== true
+    ) {
+      return;
+    }
+    const currentLease = target.leaseId
+      ? (
+          await input.db
+            .select()
+            .from(environmentLeases)
+            .where(
+              and(
+                eq(environmentLeases.companyId, input.execution.binding.companyId),
+                eq(environmentLeases.id, target.leaseId),
+              ),
+            )
+            .limit(1)
+        )[0]
+      : undefined;
+    if (
+      target.sandboxLeaseAcquisition.providerLeaseId &&
+      currentLease?.metadata?.runnerTaskReused !== true &&
+      currentLease?.metadata?.runnerTaskPreviousLeaseId !== prior.environmentLeaseId &&
+      currentLease?.metadata?.portableTaskPredecessor === undefined &&
+      await priorRemoteSandboxLeasesExcludeCurrent(input.db, {
+        companyId: input.execution.binding.companyId,
+        runId: prior.runId,
+        currentProviderLeaseId: target.sandboxLeaseAcquisition.providerLeaseId,
+      })
+    ) {
+      return;
+    }
     // The admitted task owner binds this read to the surviving physical task;
     // its suspended identity still belongs to the previous business turn.
     const result = environmentTaskResultSchema.parse(await target.runnerTask({ kind: "read_state", identity: prior }));
@@ -14892,8 +14986,32 @@ async function executePaperclipNativeSessionAttempt(
         runId: identity.runId,
         currentProviderLeaseId: taskTarget.sandboxLeaseAcquisition.providerLeaseId,
       });
+    let unretainedReplacedTask = false;
+    if (
+      taskTarget.transport === "sandbox" &&
+      taskTarget.runnerTask &&
+      replacedPluginTaskPriorId &&
+      durableIdentityMatchesSession(identity, input.execution) &&
+      identity.runId !== input.execution.binding.runId
+    ) {
+      const [priorLease] = await input.db
+        .select({ metadata: environmentLeases.metadata })
+        .from(environmentLeases)
+        .where(and(
+          eq(environmentLeases.companyId, input.execution.binding.companyId),
+          eq(environmentLeases.id, identity.environmentLeaseId),
+        ))
+        .limit(1);
+      if (
+        priorLease?.metadata?.runnerTaskExecutionStopped === true &&
+        priorLease.metadata?.runnerTaskSessionRetained !== true
+      ) {
+        unretainedReplacedTask = true;
+      }
+    }
     if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId &&
         !resumedOtherSandbox &&
+        !unretainedReplacedTask &&
         runnerdAuthorityLifecycleWithVerifiedBackup({ root, identity, execution: input.execution, allowVerifiedBackup: true }) !== "suspended") {
       remoteWarmRecovery = await inspectRemoteWarmSessionRecovery({
         db: input.db, execution: input.execution, target: input.runnerExecutionTarget, identity,
@@ -14987,6 +15105,7 @@ async function executePaperclipNativeSessionAttempt(
         skipWarmRestore: true,
         pluginCheckpointRecoveryAttempted,
         pluginTaskDescribed: pluginTaskDescription !== undefined,
+        currentPluginTaskId: pluginTaskDescription?.taskId,
         onPluginTaskDescribed: description => { pluginTaskDescription = description; },
       }));
     } catch (error) {
@@ -15483,6 +15602,7 @@ async function executePaperclipNativeSessionAttempt(
         runnerExecutionTarget: input.runnerExecutionTarget,
         bootstrapRetryLeaseOwner: input.leaseOwner,
         pluginCheckpointUnavailableConfirmed,
+        currentPluginTaskId: pluginTaskDescription?.taskId,
       }));
     } catch (error) {
       await settlePreExecutionTerminalFailure(input.db, input.execution, leaseOwner, error);
@@ -17289,10 +17409,103 @@ async function executePaperclipNativeSessionAttempt(
           codeModeEnabled: input.codeModeEnabled === true,
           interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
         });
+        const reuseRemoteTarget = input.runnerExecutionTarget;
+        if (
+          usesPluginTask &&
+          !movedSession &&
+          reuseRemoteTarget?.kind === "remote" &&
+          reuseRemoteTarget.transport === "sandbox" &&
+          reuseRemoteTarget.runnerTask &&
+          reuseRemoteTarget.leaseId
+        ) {
+          const priorIdentity: RunnerdDurableIdentity = {
+            runnerInstanceId: remoteWarmRecovery.identity.runnerInstanceId ?? "",
+            environmentLeaseId: remoteWarmRecovery.identity.environmentLeaseId ?? "",
+            runId: remoteWarmRecovery.identity.runId ?? "",
+            normalizedSessionId: remoteWarmRecovery.identity.normalizedSessionId ?? "",
+            turnId: remoteWarmRecovery.identity.turnId ?? "",
+            itemId: remoteWarmRecovery.identity.itemId ?? "",
+          };
+          const nextDescription = environmentTaskResultSchema.parse(
+            await reuseRemoteTarget.runnerTask({ kind: "describe" }),
+          );
+          if (nextDescription.kind !== "description") {
+            throw new Error("Plugin Runner description unavailable");
+          }
+          pluginTaskDescription = nextDescription;
+          const allowSameProviderTask = reuseRemoteTarget.sandboxLeaseAcquisition?.outcome === "resumed";
+          try {
+            await resolvePluginTaskResume(input.db, {
+              companyId: input.execution.binding.companyId,
+              leaseId: reuseRemoteTarget.leaseId,
+              priorIdentity,
+              ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
+            });
+          } catch (resumeError) {
+            if (
+              !(resumeError instanceof Error) ||
+              !resumeError.message.includes("(reason: predecessor_candidate_missing_session_not_retained)")
+            ) {
+              throw resumeError;
+            }
+            const inspectResumeFrom = await resolvePluginTaskResume(input.db, {
+              companyId: input.execution.binding.companyId,
+              leaseId: reuseRemoteTarget.leaseId,
+              priorIdentity,
+              inspectCheckpoint: true,
+              ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
+            });
+            let readStateUnavailable = false;
+            try {
+              environmentTaskResultSchema.parse(
+                await reuseRemoteTarget.runnerTask({
+                  kind: "read_state",
+                  identity: priorIdentity,
+                  resumeFrom: inspectResumeFrom,
+                }),
+              );
+            } catch (readError) {
+              if (!isConfirmedStoppedUnavailablePluginCheckpoint(readError)) throw readError;
+              readStateUnavailable = true;
+            }
+            if (readStateUnavailable) {
+              const retirement = await retireFinishedPerTurnRunnerdOwner({
+                db: input.db,
+                execution: input.execution,
+                root: scopedRunnerdStateRoot(input.execution),
+                identity: priorIdentity,
+                runnerExecutionTarget: reuseRemoteTarget,
+                currentPluginTaskId: nextDescription.taskId,
+                pluginCheckpointUnavailableConfirmed: true,
+                onLog: input.onLog,
+              });
+              if (!retirement.retired) {
+                throw new Error(`runner_state_identity_mismatch: ${retirement.refused}`);
+              }
+              priorOwnerRetired = true;
+              retainedTransition = undefined;
+              durableRunnerBinding = null;
+              effectiveRunnerInstanceId = input.runnerInstanceId;
+              await input.db
+                .update(heartbeatRuns)
+                .set({
+                  runnerInstanceId: effectiveRunnerInstanceId,
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, input.execution.binding.runId),
+                    eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+                    eq(heartbeatRuns.agentId, input.execution.binding.agentId),
+                  ),
+                );
+            }
+          }
+        }
         runnerdBackend = await createRunnerdBackend({
           ...input,
           toolCatalogStartup,
-          pluginTaskDescription: undefined,
+          pluginTaskDescription,
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
           recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
